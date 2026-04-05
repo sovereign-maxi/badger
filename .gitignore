@@ -1,0 +1,26 @@
+# Dependencies
+/deps/
+
+# Build artifacts
+/_build/
+/cover/
+/doc/
+*.ez
+*.beam
+
+# Test artifacts
+/tmp/
+
+# Crash dumps
+erl_crash.dump
+
+# Editor/IDE files
+.elixir_ls/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
