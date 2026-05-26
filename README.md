@@ -92,11 +92,14 @@ alias Badger.Client
   on_deposit: fn info -> MyApp.handle_deposit(info) end,
   on_confirmation: fn info -> MyApp.handle_confirmation(info) end,
   on_confirmed: fn info -> MyApp.handle_confirmed(info) end,
+  on_unconfirmed: fn info -> MyApp.handle_unconfirmed(info) end,
   on_reorg: fn info -> MyApp.handle_reorg(info) end,
   on_balance: fn info -> MyApp.handle_balance(info) end,
   on_health: fn info -> MyApp.handle_health(info) end,
   confirmations: 3,
   poll_interval_ms: 10_000,
+  balance_interval_ms: 30_000,
+  health_interval_ms: 60_000,
   max_tracked: 10_000,
   last_block_hash: stored_block_hash
 )
@@ -127,6 +130,7 @@ The Poller accepts callback functions for each lifecycle event. All callbacks ar
 | `:on_confirmation` | Confirmation count increases | `%{ref, txid, confirmations, required}` |
 | `:on_confirmed` | Required confirmations reached (once) | `%{ref, txid, confirmations, required}` |
 | `:on_reorg` | Confirmation count decreases | `%{ref, txid, previous_confirmations, confirmations}` |
+| `:on_unconfirmed` | Confirmed deposit drops below threshold (always preceded by `:on_reorg`) | `%{ref, txid, previous_confirmations, confirmations, required}` |
 | `:on_balance` | Wallet balance synced | `%{total_balance, previous_balance}` |
 | `:on_health` | Health check runs | `%{status, block_height}` |
 
@@ -187,6 +191,7 @@ mix dialyzer
 ```elixir
 defp deps do
   [
+    {:core, path: "../core"},
     {:jason, "~> 1.4"},
     {:finch, "~> 0.18"}
   ]
