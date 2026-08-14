@@ -65,8 +65,41 @@ defmodule Badger.Client do
   def gettransaction(txid) do
     case rpc_call("gettransaction", [txid]) do
       {:ok, %{"confirmations" => confs, "amount" => amount, "txid" => tx_id}}
-      when is_integer(confs) ->
+      when is_integer(confs) and is_number(amount) ->
         {:ok, %{confirmations: confs, amount: amount, txid: tx_id}}
+
+      {:ok, _} ->
+        {:error, :unexpected_response}
+
+      error ->
+        error
+    end
+  end
+
+  @doc ~S|Return the chain the node is on: "main", "test", "signet", or "regtest".|
+  @spec chain() :: {:ok, String.t()} | {:error, term()}
+  def chain do
+    case getblockchaininfo() do
+      {:ok, %{"chain" => chain}} when is_binary(chain) -> {:ok, chain}
+      {:ok, _} -> {:error, :unexpected_response}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Return the previous block hash for a block, or nil at genesis.
+  Used by the Poller to anchor its first checkpoint one block deep so
+  deposits confirming in the tip block are not skipped at boot.
+  """
+  @spec getblockheader(block_hash :: String.t()) ::
+          {:ok, %{previous_block_hash: String.t() | nil}} | {:error, term()}
+  def getblockheader(block_hash) do
+    case rpc_call("getblockheader", [block_hash]) do
+      {:ok, %{"previousblockhash" => prev}} when is_binary(prev) ->
+        {:ok, %{previous_block_hash: prev}}
+
+      {:ok, %{"hash" => _}} ->
+        {:ok, %{previous_block_hash: nil}}
 
       {:ok, _} ->
         {:error, :unexpected_response}

@@ -1,8 +1,10 @@
 # Badger
 
-Bitcoin don't care.
+Honey Badger don't care.
 
 Stateless Bitcoin Core primitives: JSON-RPC client, Taproot address derivation, deposit watching, UTXO selection, and raw transaction construction. Products depend on Badger for all Bitcoin chain interactions.
+
+Source: [github.com/sovereign-maxi/badger](https://github.com/sovereign-maxi/badger)
 
 ## Installation
 
@@ -122,7 +124,9 @@ alias Badger.TxBuilder
 
 ## Callbacks
 
-The Poller accepts callback functions for each lifecycle event. All callbacks are optional except `:lookup_address`. Callbacks run asynchronously in spawned processes to avoid blocking the poller. Confirmed deposits are evicted after a TTL to prevent unbounded memory growth.
+The Poller accepts callback functions for each lifecycle event. All callbacks are optional except `:lookup_address`. Callbacks run on a single serialized dispatcher process — in emission order, never concurrently, and never blocking the poller.
+
+**Delivery is at-least-once.** After a restart, `on_deposit` / `on_confirmed` re-fire for transactions still inside the `listsinceblock` window. Consumers must dedupe by `txid` and keep credit decisions idempotent. Confirmed deposits are evicted only once buried under `:finality_depth` blocks (default 100), so a reorg of a credited deposit can always still fire `on_unconfirmed`.
 
 | Callback | Fired When | Payload |
 |----------|-----------|---------|
@@ -200,4 +204,4 @@ end
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

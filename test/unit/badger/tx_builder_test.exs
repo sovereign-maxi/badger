@@ -197,5 +197,53 @@ defmodule Badger.TxBuilderTest do
 
       assert {:ok, _hex} = TxBuilder.build_payout("bc1p_recipient", 10_000)
     end
+
+    test "dust-gap band builds instead of erroring :insufficient_funds" do
+      # Regression: at 1 sat/vB, 1 input → fee_no_change=112,
+      # fee_with_change=155. A UTXO of 10_680 sats for a 10_000 target
+      # leaves 680: >= dust, but NOT enough to fund a change output at
+      # dust (would need 10_701). Pre-fix this fell through selection
+      # and returned :insufficient_funds despite a valid absorb-into-fee
+      # construction (bounded overpay <= dust + one output's fee).
+      MockClient.set_response(
+        :listunspent,
+        {:ok,
+         [
+           %{
+             "txid" => "tx_gap",
+             "vout" => 0,
+             "amount" => 0.00010680,
+             "confirmations" => 10,
+             "address" => "bc1p_pool"
+           }
+         ]}
+      )
+
+      MockClient.set_response(:estimatesmartfee, {:ok, 1.0})
+      MockClient.set_response(:createrawtransaction, {:ok, "0200gap..."})
+
+      assert {:ok, "0200gap..."} = TxBuilder.build_payout("bc1p_recipient", 10_000)
+    end
+
+    test "still refuses when funds genuinely don't cover amount + fee" do
+      MockClient.set_response(
+        :listunspent,
+        {:ok,
+         [
+           %{
+             "txid" => "tx_short",
+             "vout" => 0,
+             "amount" => 0.00010050,
+             "confirmations" => 10,
+             "address" => "bc1p_pool"
+           }
+         ]}
+      )
+
+      MockClient.set_response(:estimatesmartfee, {:ok, 1.0})
+
+      # 10_050 sats < 10_000 + 112 fee — truly insufficient.
+      assert {:error, :insufficient_funds} = TxBuilder.build_payout("bc1p_recipient", 10_000)
+    end
   end
 end

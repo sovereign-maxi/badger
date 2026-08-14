@@ -3,6 +3,7 @@ defmodule Badger.PollerTest do
 
   alias Badger.MockClient
   alias Badger.Poller
+  alias Badger.Poller.Dispatcher
 
   setup do
     MockClient.ensure_table()
@@ -383,6 +384,180 @@ defmodule Badger.PollerTest do
       trigger_poll(pid)
 
       assert Process.alive?(pid)
+    end
+  end
+
+  describe "dispatcher ordering + bounded fan-out" do
+    test "on_reorg always precedes on_unconfirmed (serialised dispatch)" do
+      # Deposit appears with 1 conf, then confirms at 3, then reorgs to 1.
+      pid = start_poller()
+
+      MockClient.set_response(
+        :listsinceblock,
+        {:ok,
+         %{
+           transactions: [
+             %{
+               "category" => "receive",
+               "address" => "bc1p_watched",
+               "txid" => "order_tx",
+               "amount" => 0.01,
+               "confirmations" => 3
+             }
+           ],
+           lastblock: "block_order_1"
+         }}
+      )
+
+      trigger_poll(pid)
+      sync_callbacks(pid)
+      assert_received {:deposit, _}
+
+      # Poll 2: confs increase to 4 — on_confirmed fires.
+      MockClient.set_response(
+        {:gettransaction, "order_tx"},
+        {:ok, %{confirmations: 4, amount: 0.01, txid: "order_tx"}}
+      )
+
+      MockClient.set_response(
+        :listsinceblock,
+        {:ok, %{transactions: [], lastblock: "block_order_2"}}
+      )
+
+      trigger_poll(pid)
+      sync_callbacks(pid)
+      assert_received {:confirmed, _}
+
+      # Poll 3: reorg down to 1 conf.
+      MockClient.set_response(
+        {:gettransaction, "order_tx"},
+        {:ok, %{confirmations: 1, amount: 0.01, txid: "order_tx"}}
+      )
+
+      trigger_poll(pid)
+      sync_callbacks(pid)
+
+      # Mailbox order must be reorg BEFORE unconfirmed — the documented
+      # contract, now guaranteed by the serialised dispatcher. Comparing
+      # positions (not assert_received, which skips non-matches).
+      msgs = flush_messages([])
+
+      reorg_idx = Enum.find_index(msgs, &match?({:reorg, _}, &1))
+      unconf_idx = Enum.find_index(msgs, &match?({:unconfirmed, _}, &1))
+
+      assert reorg_idx != nil and unconf_idx != nil
+      assert reorg_idx < unconf_idx
+    end
+  end
+
+  describe "finality-depth eviction" do
+    test "confirmed deposits are kept until buried past finality_depth" do
+      pid = start_poller(finality_depth: 100)
+
+      MockClient.set_response(
+        :listsinceblock,
+        {:ok,
+         %{
+           transactions: [
+             %{
+               "category" => "receive",
+               "address" => "bc1p_watched",
+               "txid" => "evict_tx",
+               "amount" => 0.01,
+               "confirmations" => 3
+             }
+           ],
+           lastblock: "block_evict_1"
+         }}
+      )
+
+      trigger_poll(pid)
+      sync_callbacks(pid)
+      assert_received {:deposit, _}
+
+      # Poll 2: confs jump to 50 — on_confirmed fires (increase past
+      # threshold); 50 < 100, so the deposit is NOT evicted.
+      MockClient.set_response(
+        {:gettransaction, "evict_tx"},
+        {:ok, %{confirmations: 50, amount: 0.01, txid: "evict_tx"}}
+      )
+
+      MockClient.set_response(
+        :listsinceblock,
+        {:ok, %{transactions: [], lastblock: "block_evict_2"}}
+      )
+
+      trigger_poll(pid)
+      assert map_size(:sys.get_state(pid).deposits) == 1
+
+      # At 100 confs: buried — evicted.
+      MockClient.set_response(
+        {:gettransaction, "evict_tx"},
+        {:ok, %{confirmations: 100, amount: 0.01, txid: "evict_tx"}}
+      )
+
+      trigger_poll(pid)
+      assert map_size(:sys.get_state(pid).deposits) == 0
+    end
+  end
+
+  describe "first-poll anchoring" do
+    test "no-checkpoint boot anchors one block deep so tip-block deposits are seen" do
+      # The deposit lives in the TIP block. listsinceblock keyed on the
+      # PREVIOUS block returns it; keyed on the tip it would not.
+      MockClient.set_response(
+        :getblockchaininfo,
+        {:ok,
+         %{
+           "blocks" => 850_000,
+           "bestblockhash" => "tip_hash",
+           "initialblockdownload" => false
+         }}
+      )
+
+      MockClient.set_response(
+        {:getblockheader, "tip_hash"},
+        {:ok, %{previous_block_hash: "prev_hash"}}
+      )
+
+      MockClient.set_response(
+        {:listsinceblock, "prev_hash"},
+        {:ok,
+         %{
+           transactions: [
+             %{
+               "category" => "receive",
+               "address" => "bc1p_watched",
+               "txid" => "tip_block_tx",
+               "amount" => 0.02,
+               "confirmations" => 1
+             }
+           ],
+           lastblock: "tip_hash"
+         }}
+      )
+
+      # No last_block_hash — fresh boot path. First poll anchors one
+      # block deep; second poll fetches since the PREVIOUS block.
+      pid = start_poller(last_block_hash: nil)
+      trigger_poll(pid)
+      trigger_poll(pid)
+      sync_callbacks(pid)
+
+      assert_received {:deposit, info}
+      assert info.txid == "tip_block_tx"
+    end
+  end
+
+  defp sync_callbacks(pid) do
+    pid |> :sys.get_state() |> Map.fetch!(:dispatcher) |> Dispatcher.sync()
+  end
+
+  defp flush_messages(acc) do
+    receive do
+      msg -> flush_messages([msg | acc])
+    after
+      0 -> Enum.reverse(acc)
     end
   end
 end

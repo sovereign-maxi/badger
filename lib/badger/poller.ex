@@ -23,13 +23,31 @@ defmodule Badger.Poller do
   - `:health_interval_ms` — health check interval (default: 60_000)
   - `:max_tracked` — maximum tracked deposits (default: 10_000)
   - `:last_block_hash` — resume from a known block hash (default: nil)
+  - `:finality_depth` — evict confirmed deposits only once buried this
+    many blocks (default: 100). Eviction by depth, not time, so a reorg
+    of a *credited* deposit can always still fire `on_unconfirmed`.
   - `:name` — GenServer name (default: __MODULE__)
+
+  ## Delivery contract (read this before writing consumers)
+
+  Callbacks are **at-least-once**: after a restart, `on_deposit` /
+  `on_confirmed` re-fire for transactions still inside the
+  `listsinceblock` window. Consumers MUST dedupe by `txid` (a seen-set
+  or a WAL dedup entry) — credit decisions keyed on these callbacks
+  have to be idempotent.
+
+  Callbacks run on a single serialised `Dispatcher` process: in
+  emission order, one at a time, never concurrently. Ordering
+  guarantees in the table above (e.g. `on_reorg` before
+  `on_unconfirmed`) hold by construction. A deposit flood produces a
+  queue on the dispatcher, not a task storm into the consumer.
   """
 
   use GenServer
 
   require Logger
 
+  alias Badger.Poller.Dispatcher
   alias Core.Precision
 
   @default_poll_ms 10_000
@@ -38,8 +56,10 @@ defmodule Badger.Poller do
   @default_confirmations 3
   @default_max_tracked 10_000
 
-  # Confirmed deposits are evicted after this many additional poll cycles.
-  @confirmed_ttl_cycles 100
+  # Confirmed deposits are evicted once buried this many blocks. Depth,
+  # not time: a reversal of a credited deposit must always still be
+  # able to fire `on_unconfirmed`. 100 blocks ≈ ~16 hours of finality.
+  @default_finality_depth 100
 
   # --- Public API ---
 
@@ -59,6 +79,11 @@ defmodule Badger.Poller do
     health_ms = Keyword.get(opts, :health_interval_ms, @default_health_ms)
     max_tracked = Keyword.get(opts, :max_tracked, @default_max_tracked)
 
+    # Serialised callback dispatch — see `Badger.Poller.Dispatcher`.
+    # Linked: if either dies, both restart together under the consumer's
+    # supervisor, keeping ordering and state consistent.
+    {:ok, dispatcher} = Dispatcher.start_link()
+
     state = %{
       last_block_hash: Keyword.get(opts, :last_block_hash),
       poll_ms: poll_ms,
@@ -66,6 +91,8 @@ defmodule Badger.Poller do
       health_ms: health_ms,
       confirmations: Keyword.get(opts, :confirmations, @default_confirmations),
       max_tracked: max_tracked,
+      finality_depth: Keyword.get(opts, :finality_depth, @default_finality_depth),
+      dispatcher: dispatcher,
       lookup_address: Keyword.fetch!(opts, :lookup_address),
       on_deposit: Keyword.get(opts, :on_deposit),
       on_confirmation: Keyword.get(opts, :on_confirmation),
@@ -75,8 +102,7 @@ defmodule Badger.Poller do
       on_balance: Keyword.get(opts, :on_balance),
       on_health: Keyword.get(opts, :on_health),
       deposits: %{},
-      last_balance: nil,
-      poll_cycle: 0
+      last_balance: nil
     }
 
     schedule(:poll, poll_ms)
@@ -89,11 +115,10 @@ defmodule Badger.Poller do
   @impl GenServer
   def handle_info(:poll, state) do
     {polled, seen_txids} = do_poll(state)
-    confirmed = check_confirmations(polled, seen_txids)
-    evicted = evict_confirmed(confirmed)
-    advanced = %{evicted | poll_cycle: evicted.poll_cycle + 1}
-    schedule(:poll, advanced.poll_ms)
-    {:noreply, advanced}
+    updated = check_confirmations(polled, seen_txids)
+    evicted = evict_confirmed(updated)
+    schedule(:poll, evicted.poll_ms)
+    {:noreply, evicted}
   end
 
   @impl GenServer
@@ -119,15 +144,23 @@ defmodule Badger.Poller do
   # --- Deposit Detection ---
 
   defp do_poll(%{last_block_hash: nil} = state) do
-    # First poll with no checkpoint — fetch the current tip only so we don't
-    # replay the entire wallet history. We start tracking from "now".
+    # First poll with no checkpoint — anchor one block DEEPER than the
+    # tip. `listsinceblock(hash)` is exclusive of `hash`'s own block, so
+    # anchoring at the tip would skip any deposit that confirmed inside
+    # the tip block during the boot window.
     case client().getblockchaininfo() do
       {:ok, %{"bestblockhash" => hash}} when is_binary(hash) ->
+        checkpoint =
+          case client().getblockheader(hash) do
+            {:ok, %{previous_block_hash: prev}} when is_binary(prev) -> prev
+            _ -> hash
+          end
+
         Logger.info(
-          "Poller: no checkpoint, starting from current tip #{String.slice(hash, 0, 12)}..."
+          "Poller: no checkpoint, anchoring one block deep at #{String.slice(checkpoint, 0, 12)}..."
         )
 
-        {%{state | last_block_hash: hash}, MapSet.new()}
+        {%{state | last_block_hash: checkpoint}, MapSet.new()}
 
       {:error, reason} ->
         Logger.warning("Poller: getblockchaininfo failed on first poll: #{inspect(reason)}")
@@ -222,11 +255,10 @@ defmodule Badger.Poller do
       confirmations: confirmations,
       address: address,
       amount_sats: amount_sats,
-      reached: false,
-      confirmed_at_cycle: nil
+      reached: false
     }
 
-    invoke(state.on_deposit, %{
+    invoke(state, state.on_deposit, %{
       ref: ref,
       txid: txid,
       address: address,
@@ -290,7 +322,7 @@ defmodule Badger.Poller do
   defp handle_confirmation_increase(txid, deposit, new_confs, required, state) do
     with_confs = %{deposit | confirmations: new_confs}
 
-    invoke(state.on_confirmation, %{
+    invoke(state, state.on_confirmation, %{
       ref: deposit.ref,
       txid: txid,
       confirmations: new_confs,
@@ -299,14 +331,14 @@ defmodule Badger.Poller do
 
     final =
       if new_confs >= required and not deposit.reached do
-        invoke(state.on_confirmed, %{
+        invoke(state, state.on_confirmed, %{
           ref: deposit.ref,
           txid: txid,
           confirmations: new_confs,
           required: required
         })
 
-        %{with_confs | reached: true, confirmed_at_cycle: state.poll_cycle}
+        %{with_confs | reached: true}
       else
         with_confs
       end
@@ -315,9 +347,9 @@ defmodule Badger.Poller do
   end
 
   defp handle_reorg(txid, deposit, new_confs, prev_confs, state) do
-    updated = %{deposit | confirmations: new_confs, reached: false, confirmed_at_cycle: nil}
+    updated = %{deposit | confirmations: new_confs, reached: false}
 
-    invoke(state.on_reorg, %{
+    invoke(state, state.on_reorg, %{
       ref: deposit.ref,
       txid: txid,
       previous_confirmations: prev_confs,
@@ -326,7 +358,7 @@ defmodule Badger.Poller do
 
     # Alert the consuming app that a previously-confirmed deposit is no longer confirmed.
     if deposit.reached do
-      invoke(state.on_unconfirmed, %{
+      invoke(state, state.on_unconfirmed, %{
         ref: deposit.ref,
         txid: txid,
         previous_confirmations: prev_confs,
@@ -343,12 +375,14 @@ defmodule Badger.Poller do
   defp evict_confirmed(%{deposits: deposits} = state) when map_size(deposits) == 0, do: state
 
   defp evict_confirmed(state) do
-    current_cycle = state.poll_cycle
-
+    # Evict only deposits buried under `finality_depth` blocks. Time- or
+    # cycle-based eviction would let a deep reorg silently reverse a
+    # credited deposit — the exact failure `on_unconfirmed` exists to
+    # report. Depth-based eviction keeps the reversal-reporting window
+    # open for the entire economically-relevant reorg horizon.
     {evict_entries, keep_deposits} =
       Enum.split_with(state.deposits, fn {_, deposit} ->
-        deposit.reached and deposit.confirmed_at_cycle != nil and
-          current_cycle - deposit.confirmed_at_cycle > @confirmed_ttl_cycles
+        deposit.reached and deposit.confirmations >= state.finality_depth
       end)
 
     if evict_entries != [] do
@@ -366,7 +400,7 @@ defmodule Badger.Poller do
         balance_sats = btc_balance |> Precision.btc_to_sats() |> Decimal.to_integer()
 
         if balance_sats != state.last_balance do
-          invoke(state.on_balance, %{
+          invoke(state, state.on_balance, %{
             total_balance: balance_sats,
             previous_balance: state.last_balance
           })
@@ -385,35 +419,30 @@ defmodule Badger.Poller do
   defp check_health(state) do
     case client().getblockchaininfo() do
       {:ok, %{"blocks" => height, "initialblockdownload" => false}} when is_integer(height) ->
-        invoke(state.on_health, %{status: :healthy, block_height: height})
+        invoke(state, state.on_health, %{status: :healthy, block_height: height})
 
       {:ok, %{"initialblockdownload" => false}} ->
-        invoke(state.on_health, %{status: :healthy, block_height: nil})
+        invoke(state, state.on_health, %{status: :healthy, block_height: nil})
 
       {:ok, %{"initialblockdownload" => true}} ->
-        invoke(state.on_health, %{status: :syncing, block_height: nil})
+        invoke(state, state.on_health, %{status: :syncing, block_height: nil})
 
       {:ok, _} ->
-        invoke(state.on_health, %{status: :unknown, block_height: nil})
+        invoke(state, state.on_health, %{status: :unknown, block_height: nil})
 
       {:error, _} ->
-        invoke(state.on_health, %{status: :unreachable, block_height: nil})
+        invoke(state, state.on_health, %{status: :unreachable, block_height: nil})
     end
   end
 
   # --- Helpers ---
 
-  defp invoke(nil, _), do: :ok
+  defp invoke(_state, nil, _), do: :ok
 
-  # Fire-and-forget: runs in an unlinked task for OTP crash reporting.
-  defp invoke(callback, payload) do
-    Task.start(fn ->
-      try do
-        callback.(payload)
-      catch
-        kind, reason -> Logger.error("Poller: callback failed (#{kind}): #{inspect(reason)}")
-      end
-    end)
+  # Dispatch through the serialised Dispatcher — bounded fan-out, strict
+  # emission ordering. See `Badger.Poller.Dispatcher`.
+  defp invoke(state, callback, payload) do
+    Dispatcher.dispatch(state.dispatcher, callback, payload)
   end
 
   defp client do
