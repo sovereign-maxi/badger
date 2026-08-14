@@ -82,13 +82,54 @@ defmodule Badger.TxBuilder do
   defp resolve_fee_rate(rate) when is_number(rate), do: {:ok, rate}
 
   defp select_utxos(utxos, amount_sats, fee_rate) do
-    # Sort UTXOs by value descending for greedy selection.
-    sorted =
+    confirmed =
       utxos
       |> Enum.filter(fn u -> u["confirmations"] > 0 end)
-      |> Enum.sort_by(fn u -> u["amount"] end, :desc)
 
-    do_select(sorted, amount_sats, fee_rate, [], 0)
+    # Prefer the smallest single UTXO that covers the spend — it keeps
+    # the pool defragmented and minimises input-count fees. Fall back to
+    # largest-first accumulation when no single UTXO suffices.
+    smallest_sufficient =
+      confirmed
+      |> Enum.sort_by(fn u -> btc_to_sats(u["amount"]) end, :asc)
+      |> Enum.find(fn u ->
+        acceptable?(btc_to_sats(u["amount"]), amount_sats, fee_rate, 1)
+      end)
+
+    case smallest_sufficient do
+      %{} = single ->
+        {:ok, [single], btc_to_sats(single["amount"])}
+
+      nil ->
+        confirmed
+        |> Enum.sort_by(fn u -> u["amount"] end, :desc)
+        |> do_select(amount_sats, fee_rate, [], 0)
+    end
+  end
+
+  # Accept when EITHER a dust-safe change output is affordable OR the
+  # remainder can be absorbed into the fee without overpaying by more
+  # than one dust output plus one output's fee. The absorb band is what
+  # closes the gap band between "no change needed" and "change covers
+  # its own fee" — pre-fix, a UTXO landing in that band fell through
+  # and could surface :insufficient_funds despite a valid construction.
+  defp acceptable?(total, target, rate, num_inputs) do
+    fee_no_change = estimate_fee(num_inputs, 1, rate)
+    fee_with_change = estimate_fee(num_inputs, 2, rate)
+    max_absorb = @dust_threshold_sats + (fee_with_change - fee_no_change)
+
+    cond do
+      # Room for a change output above the dust threshold.
+      total >= target + fee_with_change + @dust_threshold_sats ->
+        true
+
+      # No change output — absorb the remainder into the fee, bounded.
+      total >= target + fee_no_change and total - target - fee_no_change <= max_absorb ->
+        true
+
+      true ->
+        false
+    end
   end
 
   defp do_select([], _target, _rate, _selected, _total) do
@@ -99,24 +140,11 @@ defmodule Badger.TxBuilder do
     utxo_sats = btc_to_sats(utxo["amount"])
     new_total = total + utxo_sats
     new_selected = [utxo | selected]
-    num_inputs = length(new_selected)
 
-    # Estimate fee with 1 output (no change) or 2 outputs (with change).
-    fee_no_change = estimate_fee(num_inputs, 1, rate)
-    fee_with_change = estimate_fee(num_inputs, 2, rate)
-
-    cond do
-      # Exact match or slightly over — no change needed.
-      new_total >= target + fee_no_change and
-          new_total - target - fee_no_change < @dust_threshold_sats ->
-        {:ok, new_selected, new_total}
-
-      # Enough for amount + fee + change.
-      new_total >= target + fee_with_change + @dust_threshold_sats ->
-        {:ok, new_selected, new_total}
-
-      true ->
-        do_select(rest, target, rate, new_selected, new_total)
+    if acceptable?(new_total, target, rate, length(new_selected)) do
+      {:ok, new_selected, new_total}
+    else
+      do_select(rest, target, rate, new_selected, new_total)
     end
   end
 

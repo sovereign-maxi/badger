@@ -192,6 +192,20 @@ defmodule Badger.MockClient do
     get_response(:health_check, :ok)
   end
 
+  @doc false
+  def getblockheader(block_hash) do
+    case get_response({:getblockheader, block_hash}, :no_override) do
+      :no_override ->
+        get_response(
+          :getblockheader,
+          {:ok, %{previous_block_hash: "00000000000000000000prev456"}}
+        )
+
+      result ->
+        result
+    end
+  end
+
   # --- Private Helpers ---
 
   defp get_response(method, default) do
