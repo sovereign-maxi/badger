@@ -10,7 +10,7 @@ defmodule Badger.TxBuilder do
 
   require Logger
 
-  alias Core.Precision
+  alias Badger.Units
 
   # INVARIANT: Outputs below this value are uneconomical to spend.
   @dust_threshold_sats 546
@@ -182,16 +182,13 @@ defmodule Badger.TxBuilder do
   end
 
   defp btc_to_sats(btc) when is_number(btc) do
-    btc |> Precision.btc_to_sats() |> Decimal.to_integer()
+    Units.btc_to_sats(btc)
   end
 
-  # Converts integer sats to a BTC number for Bitcoin Core JSON-RPC.
-  # Uses Decimal internally for precision, then converts to float at the boundary
-  # because createrawtransaction expects numeric (not string) values in JSON.
-  # Safe for BTC amounts: IEEE 754 can represent all 8-decimal BTC values exactly
-  # up to ~0.04 BTC, and rounds correctly for larger practical amounts.
+  # Converts integer sats to a BTC number for Bitcoin Core JSON-RPC —
+  # see `Badger.Units.sats_to_btc_number/1`.
   defp sats_to_btc_number(sats) when is_integer(sats) do
-    sats |> Precision.sats() |> Precision.sats_to_btc() |> Decimal.to_float()
+    Units.sats_to_btc_number(sats)
   end
 
   defp pool_change_address do
