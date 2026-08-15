@@ -48,7 +48,7 @@ defmodule Badger.Poller do
   require Logger
 
   alias Badger.Poller.Dispatcher
-  alias Core.Precision
+  alias Badger.Units
 
   @default_poll_ms 10_000
   @default_balance_ms 30_000
@@ -247,7 +247,7 @@ defmodule Badger.Poller do
 
   defp record_deposit(tx, ref, address, state) do
     txid = tx["txid"]
-    amount_sats = (tx["amount"] || 0) |> Precision.btc_to_sats() |> Decimal.to_integer()
+    amount_sats = Units.btc_to_sats(tx["amount"] || 0)
     confirmations = tx["confirmations"] || 0
 
     deposit = %{
@@ -397,7 +397,7 @@ defmodule Badger.Poller do
   defp sync_balance(state) do
     case client().getbalance() do
       {:ok, btc_balance} ->
-        balance_sats = btc_balance |> Precision.btc_to_sats() |> Decimal.to_integer()
+        balance_sats = Units.btc_to_sats(btc_balance)
 
         if balance_sats != state.last_balance do
           invoke(state, state.on_balance, %{
