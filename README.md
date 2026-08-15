@@ -195,7 +195,7 @@ mix dialyzer
 ```elixir
 defp deps do
   [
-    {:core, path: "../core"},
+    {:decimal, "~> 3.0"},
     {:jason, "~> 1.4"},
     {:finch, "~> 0.18"}
   ]
