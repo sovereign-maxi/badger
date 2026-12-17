@@ -20,8 +20,6 @@ defmodule Badger.Client do
         timeout_ms: 10_000
   """
 
-  require Logger
-
   @default_timeout_ms 10_000
 
   # BTC/kvB to sat/vB: 1 BTC = 100,000,000 sats, 1 kvB = 1000 vB.
